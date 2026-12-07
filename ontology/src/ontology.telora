@@ -6044,16 +6044,18 @@ def lower_graph: Fn(qb::BuildCtx, PreparedPayload, GraphRequest) -> (qb::BuildCt
                 graph_multiplying_projection(request, edge)
             }
         ) {
+            let edges = array::filter(graph_unsafe_edges(payload, request, request.root).1, fn(edge) {
+                !graph_multiplying_projection(request, edge)
+            });
             fail!(
-                `graph raw joins multiply root rows without projecting every related association; move unprojected relations into correlated EXISTS`,
-                request.root,
-                graph_unsafe_edges(payload, request, request.root).1
+                `graph raw joins multiply root rows without projecting every related association; move unprojected relations into correlated EXISTS [graph_edges] \{json::stringify(codec::encode(edges))}`,
+                request.root
             )
         } else if graph_raw_row_fanout(payload, request) && request.row_grain != GraphRowGrain::Association {
+            let edges = graph_unsafe_edges(payload, request, request.root).1;
             fail!(
-                `graph raw projection crosses a multiplying relation; declare row_grain association for explicit relationship rows, or use correlated EXISTS to retain root row grain`,
-                request.root,
-                graph_count_subject_grain(payload, request, request.root).1
+                `graph raw projection crosses a multiplying relation; declare row_grain association for explicit relationship rows, or use correlated EXISTS to retain root row grain [graph_edges] \{json::stringify(codec::encode(edges))}`,
+                request.root
             )
         } else if request.row_grain == GraphRowGrain::Association && !graph_raw_row_fanout(
             payload,
