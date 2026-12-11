@@ -142,7 +142,7 @@ def epoch_millis_to_utc_sql: Fn(Array(qb::Expr), RenderCtx) -> Emitted = fn(args
 # symbolic parameter, so it never enters the occurrence-order bindings.  Epoch
 # millis members arrive wrapped in EpochMillisToUtc; the engine reads the raw
 # epoch-millis integer, so the combination renders the inner value directly.
-def zoned_time_bucket_sql: Fn(qb::UtcBucketUnit, Array(qb::Expr), RenderCtx) -> Emitted = fn(unit, args, ctx) {
+def zoned_time_bucket_sql: Fn(qb::UtcBucketUnit, Array(qb::Expr), RenderCtx, Bool) -> Emitted = fn(unit, args, ctx, epoch_result) {
     let name = match unit {
         qb::UtcBucketUnit::Year => fail!("UQL zoned buckets support day and month units only", unit),
         qb::UtcBucketUnit::Quarter => fail!("UQL zoned buckets support day and month units only", unit),
@@ -156,16 +156,26 @@ def zoned_time_bucket_sql: Fn(qb::UtcBucketUnit, Array(qb::Expr), RenderCtx) -> 
             qb::ScalarFunction::EpochMillisToUtc => emit_expr(inner.args[0], ctx),
             _ => do {
                 let rendered = emit_expr(args[0], ctx);
-                {sql: `CAST(\{rendered.sql} AS TIMESTAMP)`, ctx: rendered.ctx}
+                let sql = if epoch_result { `CAST(UNIX_TIMESTAMP(\{rendered.sql}) AS BIGINT) * 1000` }
+                    else { `CAST(\{rendered.sql} AS TIMESTAMP)` };
+                {sql, ctx: rendered.ctx}
             },
         },
         _ => do {
             let rendered = emit_expr(args[0], ctx);
-            {sql: `CAST(\{rendered.sql} AS TIMESTAMP)`, ctx: rendered.ctx}
+            let sql = if epoch_result { `CAST(UNIX_TIMESTAMP(\{rendered.sql}) AS BIGINT) * 1000` }
+                else { `CAST(\{rendered.sql} AS TIMESTAMP)` };
+            {sql, ctx: rendered.ctx}
         },
     };
     let zone = emit_expr(args[1], value.ctx);
-    {sql: `date_trunc('\{name}', \{value.sql}, \{zone.sql})`, ctx: zone.ctx}
+    let bucket = `date_trunc('\{name}', \{value.sql}, \{zone.sql})`;
+    # With epoch input the zoned truncation produces a UTC wall-clock bucket.
+    # Measure it from the UTC epoch anchor in the same timestamp representation.
+    let sql = if epoch_result {
+        `CAST(timestampdiff('SECOND', TIMESTAMP '1970-01-01 00:00:00', \{bucket}) AS BIGINT) * 1000`
+    } else { bucket };
+    {sql, ctx: zone.ctx}
 };
 
 def ordered_sql: Fn(String, qb::Ordering) -> String = fn(value, direction) {
@@ -271,7 +281,7 @@ pub def emit_expr: Fn(qb::Expr, RenderCtx) -> Emitted = fn(expr, ctx) {
             qb::ScalarFunction::UtcDaysAgo => utc_days_ago_sql(call.args, ctx),
             qb::ScalarFunction::UtcTimeBucket(spec) => utc_bucket_sql(spec, call.args[0], ctx),
             qb::ScalarFunction::EpochMillisToUtc => epoch_millis_to_utc_sql(call.args, ctx),
-            qb::ScalarFunction::ZonedTimeBucket(unit) => zoned_time_bucket_sql(unit, call.args, ctx),
+            qb::ScalarFunction::ZonedTimeBucket(unit) => zoned_time_bucket_sql(unit, call.args, ctx, False),
             _ => do {
                 let initial: Arguments = {sql: [], ctx};
                 let args = array::fold(
@@ -491,13 +501,23 @@ def measure: Fn(qb::Plan, String, RenderCtx) -> Emitted = fn(plan, name, ctx) {
 };
 
 def projected_expr: Fn(qb::NamedExprItem, RenderCtx) -> Emitted = fn(named, ctx) {
-    let value = emit_expr(named.expr, ctx);
-    match named.expr {
-        qb::Expr::Column(_) => if array::any(ctx.epoch_columns, fn(name) { name == named.alias }) {
+    if !array::any(ctx.epoch_columns, fn(name) { name == named.alias }) {
+        emit_expr(named.expr, ctx)
+    } else { match named.expr {
+        qb::Expr::Column(_) => {
+            let value = emit_expr(named.expr, ctx);
             value <~ {sql: `CAST(UNIX_TIMESTAMP(\{value.sql}) AS BIGINT) * 1000`}
-        } else { value },
-        _ => value,
-    }
+        },
+        qb::Expr::Scalar(call) => match call.function {
+            qb::ScalarFunction::ZonedTimeBucket(unit) => zoned_time_bucket_sql(unit, call.args, ctx, True),
+            qb::ScalarFunction::UtcTimeBucket(spec) => if spec.unit == qb::UtcBucketUnit::Hour {
+                let value = emit_expr(named.expr, ctx);
+                value <~ {sql: `CAST(UNIX_TIMESTAMP(\{value.sql}) AS BIGINT) * 1000`}
+            } else { emit_expr(named.expr, ctx) },
+            _ => emit_expr(named.expr, ctx),
+        },
+        _ => emit_expr(named.expr, ctx),
+    } }
 };
 
 def select_item: Fn(qb::SelectItem, qb::Plan, RenderCtx) -> Emitted = fn(item, plan, ctx) {
@@ -518,9 +538,23 @@ def select_item: Fn(qb::SelectItem, qb::Plan, RenderCtx) -> Emitted = fn(item, p
     }
 };
 
+def grouping_or_order_expr: Fn(qb::Expr, qb::Plan, RenderCtx) -> Emitted = fn(expr, plan, ctx) {
+    let encoded = array::find(plan.projection, fn(item) {
+        match item {
+            qb::SelectItem::NamedExpr(named) => named.expr == expr &&
+                array::any(ctx.epoch_columns, fn(name) { name == named.alias }),
+            _ => False,
+        }
+    });
+    match encoded {
+        Some(qb::SelectItem::NamedExpr(named)) => projected_expr(named, ctx),
+        _ => emit_expr(expr, ctx),
+    }
+};
+
 def order_key: Fn(qb::OrderKey, qb::Plan, RenderCtx) -> Emitted = fn(key, plan, ctx) {
     match key {
-        qb::OrderKey::Expr(expr) => emit_expr(expr, ctx),
+        qb::OrderKey::Expr(expr) => grouping_or_order_expr(expr, plan, ctx),
         qb::OrderKey::AggregateRef(ref) => measure(plan, ref.alias, ctx),
         qb::OrderKey::Aggregate(call) => aggregate(call, ctx),
     }
@@ -1430,7 +1464,11 @@ def emit_rows_from: Fn(qb::Plan, Bool, RenderCtx, Option(String)) -> Emitted = f
                     }
                 );
                 let where_clause = render_where(plan, joins.ctx);
-                let grouping = render_exprs(plan.grouping, where_clause.ctx);
+                let group_initial: Arguments = {sql: [], ctx: where_clause.ctx};
+                let grouping = array::fold(plan.grouping, group_initial, fn(state, expr) {
+                    let rendered = grouping_or_order_expr(expr, plan, state.ctx);
+                    {sql: array::push(state.sql, rendered.sql), ctx: rendered.ctx}
+                });
                 let having_initial: Arguments = {sql: [], ctx: grouping.ctx};
                 let having = array::fold(
                     plan.having,
@@ -1461,7 +1499,7 @@ def emit_rows_from: Fn(qb::Plan, Bool, RenderCtx, Option(String)) -> Emitted = f
                 };
                 let where_sql = where_clause.sql;
                 let group_sql = if array::length(plan.grouping) > 0 {
-                    ` GROUP BY \{grouping.sql}`
+                    ` GROUP BY \{string::join(grouping.sql, ", ")}`
                 } else {
                     ""
                 };
@@ -1726,8 +1764,10 @@ pub def epoch_result_columns: Fn(qb::QueryAst, Array(String)) -> Array(String) =
                                 qb::Expr::Column(_) => True,
                                 qb::Expr::Scalar(call) => match call.function {
                                     qb::ScalarFunction::UtcTimeBucket(spec) =>
-                                        spec.unit == qb::UtcBucketUnit::Day &&
+                                        (spec.unit == qb::UtcBucketUnit::Day || spec.unit == qb::UtcBucketUnit::Hour) &&
                                         spec.encoding == qb::UtcBucketEncoding::DateTimeUtc,
+                                    qb::ScalarFunction::ZonedTimeBucket(unit) =>
+                                        unit == qb::UtcBucketUnit::Day || unit == qb::UtcBucketUnit::Month,
                                     _ => False,
                                 },
                                 _ => False,

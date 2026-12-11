@@ -51,6 +51,7 @@ try {
         'lower': [['active'], ['active'], ['idle'], ['active'], ['active'], ['Éactive'], ['active']],
         'days_ago': Array(7).fill(['2026-03-03T07:25:00Z']), 'days_ago_null': Array(7).fill([null]),
         'bucket_hour': Array(7).fill(['2026-03-05 07:00:00']),
+        'bucket_epoch_hour': Array(7).fill([Date.parse('2026-12-11T13:00:00Z')]),
         // 10.4.0.0/16: binary prefix range ["10.4.", "10.4/") keeps 10.40.x.x out.
         'capacity_equal': [[1], [2]],
         'capacity_less': [[3], [18]],
@@ -69,6 +70,8 @@ try {
         'zoned_day_midnight_repeat': 'America/Havana',
         'zoned_day_midnight_repeat_late': 'America/Havana',
         'zoned_day_midnight_skipped': 'America/Havana',
+        'bucket_epoch_dst': 'America/New_York', 'bucket_epoch_havana': 'America/Havana',
+        'bucket_epoch_half': 'Asia/Kolkata', 'bucket_epoch_numeric': 'Asia/Shanghai',
     };
     const zonedExpected = {
         'zoned_day': [['2026-03-05 05:00:00']],
@@ -85,6 +88,10 @@ try {
         // America/Havana 2026-03-08: skipped local midnight, bucket start uses
         // the pre-transition offset (the 05:00Z transition instant).
         'zoned_day_midnight_skipped': [['2026-03-08 05:00:00']],
+        'bucket_epoch_dst': [[Date.parse('2026-03-08T05:00:00Z')]],
+        'bucket_epoch_havana': [[Date.parse('2026-11-01T05:00:00Z')]],
+        'bucket_epoch_half': [[Date.parse('2026-03-04T18:30:00Z')]],
+        'bucket_epoch_numeric': Array(7).fill([1796918400000]),
     };
     const unordered = new Set(['grouped', 'distinct', 'union', 'latest', 'joined']);
     const seen = new Set();
@@ -92,7 +99,7 @@ try {
         assert.equal(query.sql.match(/\?/g)?.length ?? 0, query.bindings.length, name);
         const zoned = Object.hasOwn(zones, name);
         const sql = normalizeUqlForSqlite(query.sql)
-            .replace(/:__dari_\d+/, zoned ? `'${zones[name]}'` : match => match);
+            .replace(/:__dari_\d+/g, zoned ? `'${zones[name]}'` : match => match);
         const statement = db.prepare(sql);
         statement.setReturnArrays(true);
         if (name === 'capacity_projection') statement.setReadBigInts(true);

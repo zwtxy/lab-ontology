@@ -1375,6 +1375,44 @@ def zoned_epoch_case: Case = do {
     );
     {name: "zoned_epoch_day", query: {...rendered, sql: `SELECT \{rendered.sql}`}}.ty!(Case)
 };
+def bucket_epoch_query: Fn(qb::BuildCtx, Array(qb::SelectItem), Array(String)) -> qb::Query =
+    fn(ctx, projection, columns) {
+        let ast = qb::finish(ctx, qb::QueryPlan::Rows(plan <~ {projection, ordering: []}));
+        uql::build_query_epoch_projected(ast, [], [], uql::epoch_result_columns(ast, columns))
+    };
+def grouped_bucket_epoch_query: Fn(qb::BuildCtx, qb::Expr) -> qb::Query =
+    fn(ctx, bucket) {
+        let ast = qb::finish(ctx, qb::QueryPlan::Rows(plan <~ {
+            projection: [qb::named_expr_item(bucket, "bucket")],
+            grouping: [bucket],
+            ordering: [qb::order_by(qb::OrderKey::Expr(bucket), qb::Ordering::Asc)],
+        }));
+        uql::build_query_epoch_projected(ast, [], [], uql::epoch_result_columns(ast, ["bucket"]))
+    };
+def zoned_bucket_epoch_cases: Array(Case) = array::map(
+    [("bucket_epoch_dst", "2026-03-08 07:25:00"),
+        ("bucket_epoch_havana", "2026-11-01 04:30:00"),
+        ("bucket_epoch_half", "2026-03-05 07:25:00")],
+    fn(entry) {
+        let bound = qb::bind(source.0, qb::Val::String(entry.1));
+        let bucket = qb::scalar(qb::ScalarFunction::ZonedTimeBucket(qb::UtcBucketUnit::Day),
+            [bound.1, qb::Expr::Parameter(1)]);
+        {name: entry.0, query: grouped_bucket_epoch_query(bound.0, bucket)}.ty!(Case)
+    }
+);
+def numeric_bucket_epoch_case: Case = do {
+    let bound = qb::bind(source.0, qb::Val::Int(1796971217875));
+    let utc = qb::scalar(qb::ScalarFunction::EpochMillisToUtc, [bound.1]);
+    let bucket = qb::scalar(qb::ScalarFunction::ZonedTimeBucket(qb::UtcBucketUnit::Day),
+        [utc, qb::Expr::Parameter(1)]);
+    {name: "bucket_epoch_numeric", query: bucket_epoch_query(bound.0, [qb::named_expr_item(bucket, "bucket")], ["bucket"])}.ty!(Case)
+};
+def hour_bucket_epoch_case: Case = do {
+    let bound = qb::bind(source.0, qb::Val::String("2026-12-11 13:45:00"));
+    let bucket = qb::scalar(qb::ScalarFunction::UtcTimeBucket(
+        {unit: qb::UtcBucketUnit::Hour, encoding: qb::UtcBucketEncoding::DateTimeUtc}), [bound.1]);
+    {name: "bucket_epoch_hour", query: bucket_epoch_query(bound.0, [qb::named_expr_item(bucket, "bucket")], ["bucket"])}.ty!(Case)
+};
 def capacity_sql: qb::Query = scalar_query(qb::ScalarFunction::ParseCapacityMb, [qb::column(source.1, "capacity")]);
 
 pub def capacity_parser_emits_every_input_binding_in_sql_order: test::Test = test::should_ok(fn() {
@@ -1397,7 +1435,8 @@ def capacity_cases: Array(Case) = [
 ];
 
 pub def execution_queries: Value = codec::encode(
-    array::concat([cases, epoch_cases, epoch_utc_cases, zoned_cases, [zoned_epoch_case], capacity_cases])
+    array::concat([cases, epoch_cases, epoch_utc_cases, zoned_cases, [zoned_epoch_case],
+        zoned_bucket_epoch_cases, [numeric_bucket_epoch_case, hour_bucket_epoch_case], capacity_cases])
 );
 pub def nonnull_wrapper_keeps_occurrence_bindings: test::Test = test::should_ok(
     fn() {
