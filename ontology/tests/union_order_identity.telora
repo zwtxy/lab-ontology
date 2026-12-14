@@ -171,7 +171,7 @@ def make_cast: Fn(String, String, Type, Type, String, String) -> protocol::Devic
         variant_type,
         variant_enum,
         variant,
-        variant_name: "_kind", paths: [],
+        variant_name: "_kind", paths: [], traits: [],
         attributes: []
     }.ty!(protocol::DeviceCast)
 };
@@ -399,10 +399,11 @@ def agg_profile: q::PlanProfile = {
         q::Operator::Limit,
         q::Operator::Bind,
         q::Operator::Scalar,
-        q::Operator::Filter
+        q::Operator::Filter,
+        q::Operator::Exists
     ],
     allowed_join_kinds: [],
-    allowed_aggregates: [q::AggregateFunction::Count, q::AggregateFunction::Sum],
+    allowed_aggregates: [q::AggregateFunction::Count, q::AggregateFunction::Sum, q::AggregateFunction::Avg],
     allowed_scalars: [
         q::ScalarFunction::Eq,
         q::ScalarFunction::IsNotNull,
@@ -455,6 +456,114 @@ pub def repeated_dimension_has_one_source_projection: test::Test = test::should_
         }
     }
 );
+
+def nested_metric_plan: Fn(String, Int) -> String = fn(key, index) {
+    let metric = metric_member("count_val");
+    let id = metric_member("id");
+    let source = `{"source":{"kind":"scan","root":"m","nodes":[{"id":"m","dataset":"lab::metric_item"}]},
+        "steps":[{"id":"p","kind":"project","body":{"kind":"record","fields":[
+            {"name":"id","value":{"kind":"member","node":"m","member":"\{id}"}},
+            {"name":"val","value":{"kind":"member","node":"m","member":"\{metric}"}},
+            {"name":"marker","value":{"kind":"parameter","index":\{index},"input_type":"Int","nullable":false,"logical":null}}
+        ]}}]}`;
+    `{"source":{"kind":"regroup","inputs":[\{source}]},"steps":[
+        {"id":"g","kind":"group_by","body":{"kind":"record","fields":[
+            {"name":"id","value":{"kind":"output","name":"id"}},
+            {"name":"marker","value":{"kind":"output","name":"marker"}}
+        ]}},
+        {"id":"p","kind":"project","body":{"kind":"record","fields":[
+            {"name":"\{key}","value":{"kind":"output","name":"id"}},
+            {"name":"marker","value":{"kind":"output","name":"marker"}},
+            {"name":"n","value":{"kind":"call","name":"count","args":[{"kind":"output","name":"val"}]}}
+        ]}}
+    ]}`
+};
+
+def template_value: Fn(Value, String) -> Value = fn(template, key) {
+    match template {
+        Value::Object(fields) => match dict::get(fields, key) {
+            Some(value) => value,
+            None => fail!("missing template field", key)
+        },
+        _ => fail!("expected query template")
+    }
+};
+
+def cte_prefix: Fn(Value) -> String = fn(template) {
+    string::join(array::map(codec::decode@[Array(Value)](template_value(template, "prefix")).unwrap!(), sql_text), "")
+};
+
+pub def recursive_cte_aggregate_filter_and_pagination: test::Test = test::should_ok(fn() {
+    let grouped = nested_metric_plan("id", 0);
+    let input = parse(`{"dialect":"Uql","intent":{"source":{"kind":"regroup","inputs":[\{grouped}]},"steps":[
+        {"id":"f","kind":"filter","body":{"kind":"binary","op":">",
+            "left":{"kind":"output","name":"n"},"right":{"kind":"parameter","index":1,"input_type":"Int","nullable":false,"logical":"Int"}}},
+        {"id":"o","kind":"order_by","body":{"terms":[{"direction":"Desc","value":{"kind":"output","name":"n"}}]}},
+        {"id":"t","kind":"take","body":{"count":5}}
+    ]}}`);
+    let checked = p::dispatch(metric_program, request("transform", input));
+    let prefix = cte_prefix(checked);
+    let page = sql_text(checked);
+    let total = codec::decode@[String](template_value(checked, "total_sql")).unwrap!();
+    if string::starts_with(prefix, "WITH __rel_0_0 AS (") &&
+        array::length(string::split(prefix, "WITH ")) == 2 &&
+        string::contains(prefix, ":__dari_0 AS `marker`") &&
+        string::contains(prefix, ", __rel_0 AS (SELECT ") &&
+        string::contains(prefix, "FROM __rel_0_0") &&
+        string::contains(page, "FROM __rel_0") &&
+        string::contains(page, "`n` > :__dari_1") &&
+        string::contains(page, "LIMIT 5") &&
+        string::contains(total, "FROM __rel_0") &&
+        string::contains(total, "`n` > :__dari_1") {
+        ()
+    } else { fail!("expected one WITH with dependencies before their consumers", [prefix, page, total]) }
+});
+
+pub def recursive_cte_association_uses_distinct_branch_names: test::Test = test::should_ok(fn() {
+    let left = nested_metric_plan("left_id", 0);
+    let right = nested_metric_plan("right_id", 1);
+    let input = parse(`{"dialect":"Uql","intent":{"source":{"kind":"identity_join","inputs":[\{left},\{right}]},"steps":[
+        {"id":"j","kind":"identity_join","body":{"mode":"semi_join","keys":[{"left":"left_id","right":"right_id"}]}},
+        {"id":"o","kind":"order_by","body":{"terms":[{"direction":"Asc","value":{"kind":"output","name":"left_id"}}]}},
+        {"id":"t","kind":"take","body":{"count":5}}
+    ]}}`);
+    let checked = p::dispatch(metric_program, request("transform", input));
+    let prefix = cte_prefix(checked);
+    let page = sql_text(checked);
+    if string::starts_with(prefix, "WITH __rel_0_0 AS (") &&
+        array::length(string::split(prefix, "WITH ")) == 2 &&
+        string::contains(prefix, "FROM __rel_0_0") &&
+        string::contains(prefix, ", __rel_1_0 AS (") &&
+        string::contains(prefix, "FROM __rel_1_0") &&
+        string::contains(prefix, ", __rel_1 AS (") &&
+        string::contains(prefix, ":__dari_0 AS `marker`") &&
+        string::contains(prefix, ":__dari_1 AS `marker`") &&
+        string::contains(page, "FROM __rel_0 AS l") &&
+        string::contains(page, "FROM __rel_1 AS r") {
+        ()
+    } else { fail!("expected separate CTE names for both join branches", [prefix, page]) }
+});
+
+pub def recursive_cte_relative_filter_shares_top_level_prefix: test::Test = test::should_ok(fn() {
+    let grouped = nested_metric_plan("id", 0);
+    let input = parse(`{"dialect":"Uql","intent":{"source":{"kind":"regroup","inputs":[\{grouped}]},"steps":[
+        {"id":"f","kind":"filter","body":{"kind":"binary","op":">",
+            "left":{"kind":"output","name":"n"},
+            "right":{"kind":"call","name":"avg","args":[{"kind":"output","name":"n"}]}}},
+        {"id":"o","kind":"order_by","body":{"terms":[{"direction":"Asc","value":{"kind":"output","name":"id"}}]}},
+        {"id":"t","kind":"take","body":{"count":5}}
+    ]}}`);
+    let checked = p::dispatch(metric_program, request("transform", input));
+    let prefix = cte_prefix(checked);
+    let page = sql_text(checked);
+    if array::length(string::split(prefix, "WITH ")) == 2 &&
+        string::contains(prefix, ", __rel_relative_2 AS (SELECT * FROM __rel_0)") &&
+        string::contains(page, "FROM __rel_relative_2 AS outer_rows") &&
+        string::contains(page, "FROM __rel_relative_2 AS inner_rows") &&
+        !string::contains(page, "WITH ") {
+        ()
+    } else { fail!("expected a shared CTE in the top-level WITH", [prefix, page]) }
+});
 
 def metric_union_sum_query: Fn(String, String) -> Value = fn(member, dialect) {
     let branch = `{"source":{"kind":"scan","root":"m","nodes":[{"id":"m","dataset":"lab::metric_item"}]},"steps":[{"id":"project","kind":"project","body":{"kind":"record","fields":[{"name":"val","value":{"kind":"member","node":"m","member":"\{member}"}}]}}]}`;

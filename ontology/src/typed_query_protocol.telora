@@ -901,9 +901,9 @@ type UnionColumn = struct {
     nullable: Bool,
     wire_encoding: Option(String)
 };
-type UnionTemplate = struct {
+type UnionTemplate(Prefix) = struct {
     container: String, receipt: Receipt, columns: Array(UnionColumn), max_rows: Option(Int),
-    prefix: Array(rel::Fragment), sql: String, total_sql: Option(String),
+    prefix: Array(Prefix), sql: String, total_sql: Option(String),
     key_columns: Option(Array(String)), order_clause: Option(String)
 };
 type UnionLeaf = struct {
@@ -917,13 +917,18 @@ type UnionLeaf = struct {
     bindings: Option(Value),
     columns: Array(UnionColumn),
     key_columns: Option(Array(String)),
-    prefix: Option(Array(rel::Fragment)),
+    prefix: Option(Array(rel::Cte)),
     order_clause: Option(String)
 };
-def compose_inputs: Fn(Array(UnionLeaf)) -> Array(rel::Fragment) = fn(inputs) {
-    rel::inputs(array::map(inputs, fn(leaf) {
-        {prefix: leaf.prefix, statement: {sql: leaf.sql, bindings: leaf.bindings}.ty!(rel::Fragment)}.ty!(rel::Input)
-    }))
+def compose_inputs: Fn(String, Array(UnionLeaf)) -> Array(rel::Cte) = fn(scope, inputs) {
+    array::flat_map(array::enumerate(inputs), fn(entry) {
+        let leaf = entry.1;
+        let dependencies = match leaf.prefix { Some(ctes) => ctes, None => [] };
+        array::push(dependencies, {
+            name: rel::input_name(scope, entry.0),
+            body: {sql: leaf.sql, bindings: leaf.bindings}.ty!(rel::Fragment)
+        }.ty!(rel::Cte))
+    })
 };
 type CheckedLeaf = struct {
     leaf: UnionLeaf,
@@ -931,7 +936,7 @@ type CheckedLeaf = struct {
     summary: ps::PlanSummary
 };
 type CheckedTemplate = struct {
-    template: UnionTemplate,
+    template: UnionTemplate(rel::Cte),
     pivot: Option(Pivot),
     pivot_rank: Option(Value),
     summary: ps::PlanSummary
@@ -979,7 +984,13 @@ def encode_checked_plan: Fn(CheckedPlan) -> Value = fn(plan) {
     let (encoded, pivot_rank) = match plan {
         CheckedPlan::Leaf(checked) => (codec::encode(checked.leaf), checked.pivot_rank),
         CheckedPlan::Composed(checked) => {
-            let base = codec::encode(checked.template);
+            let t = checked.template;
+            let wire: UnionTemplate(rel::Fragment) = {
+                container: t.container, receipt: t.receipt, columns: t.columns, max_rows: t.max_rows,
+                prefix: rel::prefix(t.prefix), sql: t.sql, total_sql: t.total_sql,
+                key_columns: t.key_columns, order_clause: t.order_clause
+            };
+            let base = codec::encode(wire);
             let with_pivot = match checked.pivot {
                 Some(p) => match base {
                     Value::Object(fields) => {
@@ -2590,8 +2601,8 @@ fn(input, step, profile, published_types, quote, dialect) {
 type IdentityLookup = struct { identity: String, domain: String, label: String };
 
 def identity_lookup: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation),
-    Envelope, Step, CheckedLeaf, Receipt, Array(typed::TypeRef), Fn(String) -> String) -> CheckedTemplate =
-fn(payload, catalog, relations, envelope, step, ranked, receipt, published_types, quote) {
+    Envelope, Step, CheckedLeaf, Receipt, Array(typed::TypeRef), Fn(String) -> String, String) -> CheckedTemplate =
+fn(payload, catalog, relations, envelope, step, ranked, receipt, published_types, quote, scope) {
     let spec = codec::decode@[IdentityLookup](step.body).unwrap!();
     let keys = match ranked.summary.key_proof {
         ps::KeyProof::Unique(u) => u.keys,
@@ -2711,7 +2722,7 @@ fn(payload, catalog, relations, envelope, step, ranked, receipt, published_types
         } else { () };
         let tag = string::replace(entry.1.0, "'", "''");
         let index = entry.0 + 1;
-        rel::lookup(tag, index, quote(spec.identity))
+        rel::lookup(tag, rel::input_name(scope, index), quote(spec.identity))
     });
     let result_name = quote(spec.label);
     let domain_name = quote(spec.domain);
@@ -2729,7 +2740,7 @@ fn(payload, catalog, relations, envelope, step, ranked, receipt, published_types
     let summary = ps::infer_summary(ps::SummaryOp::LookupIdentity(label_col), [ranked.summary]);
     let order_clause = ranked.leaf.order_clause;
     let order = match order_clause { Some(clause) => ` ORDER BY \{clause}`, None => "" };
-    let enriched = rel::project(rel::ranked_input, `ranked.*, CASE ranked.\{domain_name} \{case_sql} ELSE NULL END AS \{result_name}`, "ranked");
+    let enriched = rel::project(`SELECT * FROM \{rel::input_name(scope, 0)}`, `ranked.*, CASE ranked.\{domain_name} \{case_sql} ELSE NULL END AS \{result_name}`, "ranked");
     {
         template: {
             container: "table",
@@ -2737,7 +2748,7 @@ fn(payload, catalog, relations, envelope, step, ranked, receipt, published_types
             columns: array::map(summary.columns, to_wire_column),
             max_rows: ps::row_bound_to_option(summary.row_bound),
             key_columns: ps::key_proof_columns(summary.key_proof),
-            prefix: compose_inputs(array::concat([[ranked.leaf], array::map(targets, fn(target) { target.1 })])),
+            prefix: compose_inputs(scope, array::concat([[ranked.leaf], array::map(targets, fn(target) { target.1 })])),
             sql: `\{enriched}\{order}`,
             total_sql: None,
             order_clause
@@ -2857,10 +2868,10 @@ def relative_predicate: Fn(Value) -> Bool = fn(body) {
     }
 };
 
-def filter_relative: Fn(CheckedTemplate, Value, qb::PlanProfile, typed::Dialect, Array(typed::TypeRef), Fn(String) -> String) -> CheckedTemplate =
-fn(input, body, profile, dialect, published_types, quote) {
+def filter_relative: Fn(CheckedTemplate, Value, qb::PlanProfile, typed::Dialect, Array(typed::TypeRef), Fn(String) -> String, String) -> CheckedTemplate =
+fn(input, body, profile, dialect, published_types, quote, scope) {
     let columns = input.summary.columns;
-    let input_sql = input.template.sql;
+    let source = `\{scope}_relative_\{array::length(input.template.prefix)}`;
     let (operand, keep_null) = relative_operand(body);
     let predicate = codec::decode@[Binary](operand).unwrap!();
     let left = codec::decode@[Output](predicate.left).unwrap!();
@@ -2901,7 +2912,11 @@ fn(input, body, profile, dialect, published_types, quote) {
     let next_summary = ps::infer_summary(ps::SummaryOp::Filter, [input.summary]);
     {
         template: input.template <~ {
-            sql: rel::render(input_sql, RelPlan::RelativeFilter({field, op, measure, partition, keep_null}.ty!(rel::Relative))),
+            prefix: array::push(input.template.prefix, {
+                name: source,
+                body: {sql: input.template.sql, bindings: None}.ty!(rel::Fragment)
+            }.ty!(rel::Cte)),
+            sql: rel::render(source, RelPlan::RelativeFilter({field, op, measure, partition, keep_null}.ty!(rel::Relative))),
             order_clause: None,
             total_sql: None
         },
@@ -3325,7 +3340,7 @@ type ProjectedStage = struct {
     materialized_order_input: Option(String)
 };
 
-def limit_projected: Fn(UnionTemplate, Option(String), Int) -> String = fn(template, materialized_order_input, limit) {
+def limit_projected: Fn(UnionTemplate(rel::Cte), Option(String), Int) -> String = fn(template, materialized_order_input, limit) {
     match materialized_order_input {
         Some(_) => `\{template.sql} LIMIT \{limit}`,
         None => {
@@ -3336,8 +3351,8 @@ def limit_projected: Fn(UnionTemplate, Option(String), Int) -> String = fn(templ
 };
 
 def finish_projected: Fn(
-    CheckedTemplate, Array(Step), Bool, qb::PlanProfile, typed::Dialect, Array(typed::TypeRef), Fn(String) -> String, Array(typed::Dataset)
-) -> ProjectedStage = fn(input, steps, regroup, profile, dialect, published_types, quote, catalog) {
+    CheckedTemplate, Array(Step), Bool, qb::PlanProfile, typed::Dialect, Array(typed::TypeRef), Fn(String) -> String, Array(typed::Dataset), String
+) -> ProjectedStage = fn(input, steps, regroup, profile, dialect, published_types, quote, catalog, scope) {
     let explicit_nulls = dialect != typed::Dialect::Sqlite;
     let initial: ProjectedStage = {result: input, partition: None, has_partition_counts: False, ranked_order: None, materialized_order_input: None, terminal: False,
         pending_group: None, last_group: None, pivot: None, has_grouped: False};
@@ -3491,7 +3506,7 @@ def finish_projected: Fn(
                             fail!("truncate_per counts describe the selected rows. Use top_per before filter", filter_step.body)
                         } else { () };
                         let filtered = if relative_predicate(filter_step.body) {
-                            filter_relative(result, filter_step.body, profile, dialect, published_types, quote)
+                            filter_relative(result, filter_step.body, profile, dialect, published_types, quote, scope)
                         } else {
                             let predicate = projected_filter_sql(filter_step.body, result.summary.columns, published_types, quote, dialect);
                             let op = match result.summary.match_bound {
@@ -3573,8 +3588,8 @@ def finish_projected: Fn(
 type IdentityKey = struct {left: String, right: String};
 type IdentityJoin = struct {keys: Array(IdentityKey), mode: String};
 
-def identity_join: Fn(CheckedLeaf, CheckedLeaf, Step, Receipt, typed::Dialect, Fn(String) -> String) -> CheckedTemplate =
-fn(left, right, step, receipt, dialect, quote) {
+def identity_join: Fn(CheckedLeaf, CheckedLeaf, Step, Receipt, typed::Dialect, Fn(String) -> String, String) -> CheckedTemplate =
+fn(left, right, step, receipt, dialect, quote, scope) {
     let spec = codec::decode@[IdentityJoin](step.body).unwrap!();
     if left.summary.container != "table" || right.summary.container != "table" ||
         left.leaf.pivot != None || right.leaf.pivot != None || spec.keys == [] {
@@ -3616,9 +3631,11 @@ fn(left, right, step, receipt, dialect, quote) {
     } else { () };
     let lhs = string::join(array::map(spec.keys, fn(key) { `l.\{quote(key.left)}` }), ", ");
     let rhs = string::join(array::map(spec.keys, fn(key) { `r.\{quote(key.right)}` }), ", ");
+    let left_source = rel::input_name(scope, 0);
+    let right_source = rel::input_name(scope, 1);
     let sql = if inner_join || (expand && !left_join) {
-        rel::render("SELECT * FROM __rel_0", RelPlan::InnerJoin(predicate))
-    } else { rel::join(dialect, left_join, spec.mode == "anti_join", predicate, lhs, rhs) };
+        rel::render(left_source, RelPlan::InnerJoin((right_source, predicate)))
+    } else { rel::join(dialect, left_join, spec.mode == "anti_join", predicate, lhs, rhs, left_source, right_source) };
     let summary = ps::infer_summary(
         ps::SummaryOp::IdentityJoin({
             left_join, inner_join, expand,
@@ -3634,7 +3651,7 @@ fn(left, right, step, receipt, dialect, quote) {
             receipt,
             columns: array::map(summary.columns, to_wire_column),
             max_rows: ps::row_bound_to_option(summary.row_bound),
-            prefix: compose_inputs([left.leaf, right.leaf]),
+            prefix: compose_inputs(scope, [left.leaf, right.leaf]),
             key_columns: ps::key_proof_columns(summary.key_proof),
             order_clause: None,
             total_sql: None,
@@ -3674,7 +3691,7 @@ def safe_association_group: Fn(Array(typed::Dataset), Intent, Record, Array(Step
     }
 };
 
-def check_plan_internal: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), String, Array(DeviceCast), Array(ProjectionAlignment), Array(typed::TypeRef), Envelope, Intent) -> CheckedPlan = fn(payload, catalog, relations, contract_id, casts, alignments, published_types, envelope, authored) {
+def check_plan_internal: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), String, Array(DeviceCast), Array(ProjectionAlignment), Array(typed::TypeRef), Envelope, Intent, String) -> CheckedPlan = fn(payload, catalog, relations, contract_id, casts, alignments, published_types, envelope, authored, scope) {
     array::fold(authored.steps, [].ty!(Array(String)), fn(ids, step) {
         if step.id == "" || array::any(ids, fn(id) { id == step.id }) {
             fail!("query step identities must be nonempty and unique", step.body)
@@ -3820,7 +3837,7 @@ def check_plan_internal: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(
                             {id: "pivot_take", kind: "take", body: codec::encode({count: pivot.max_columns}.ty!(Take))}.ty!(Step)
                         ]])};
                         let checked_rank = check_plan_internal(payload, catalog, relations, contract_id, casts, alignments, published_types,
-                            envelope <~ {intent: codec::encode(rank)}, rank);
+                            envelope <~ {intent: codec::encode(rank)}, rank, scope);
                         Some(encode_checked_plan(checked_rank))
                     } else { None };
                     CheckedPlan::Composed({
@@ -3845,10 +3862,11 @@ def check_plan_internal: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(
                     request.nodes != [] || request.pair != None {
                     fail!("identity operation requires independently projected inputs", step.body)
                 } else { () };
-                let inputs = array::map(branches, fn(branch) {
+                let inputs = array::map(array::enumerate(branches), fn(entry) {
+                    let branch = entry.1;
                     let branch_intent = decode_plan(branch);
                     to_union_leaf(check_plan_internal(payload, catalog, relations, contract_id,
-                        casts, alignments, published_types, envelope <~ {intent: branch}, branch_intent))
+                        casts, alignments, published_types, envelope <~ {intent: branch}, branch_intent, rel::input_name(scope, entry.0)))
                 });
                 let receipt = {contractId: contract_id, inputDigest: hash::sha256(json::stringify(envelope.intent)),
                     consumedStepIds: array::map(request.steps, fn(step) { step.id })}.ty!(Receipt);
@@ -3858,14 +3876,14 @@ def check_plan_internal: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(
                     if !array::any(payload.profile.allowed_operators, fn(op) { op == required }) {
                         fail!("model query profile does not allow this identity join", step.body)
                     } else { () };
-                    identity_join(inputs[0], inputs[1], step, receipt, dialect, quote)
+                    identity_join(inputs[0], inputs[1], step, receipt, dialect, quote, scope)
                 } else {
-                    identity_lookup(payload, catalog, relations, envelope, step, inputs[0], receipt, published_types, quote)
+                    identity_lookup(payload, catalog, relations, envelope, step, inputs[0], receipt, published_types, quote, scope)
                 };
                 let remaining = array::flat_map(array::enumerate(request.steps), fn(entry) {
                     if entry.0 == 0 { [] } else { [entry.1] }
                 });
-                let planned = finish_projected(initial, remaining, True, payload.profile, dialect, published_types, quote, catalog);
+                let planned = finish_projected(initial, remaining, True, payload.profile, dialect, published_types, quote, catalog, scope);
                 finish(planned)
             },
             None => {
@@ -3888,7 +3906,7 @@ def check_plan_internal: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(
                 let mapping = lowered.1;
                 if regroup && plan.branches != None {
                     to_union_leaf(check_plan_internal(payload, catalog, relations, contract_id, casts, alignments, published_types,
-                        envelope <~ {intent: branch}, original))
+                        envelope <~ {intent: branch}, original, rel::input_name(scope, entry.0)))
                 } else {
                     if plan.steps == [] || plan.branches != None || plan.pair != None || array::any(plan.steps, fn(step) {
                         step.kind == "order_by" || step.kind == "take" || step.kind == "take_opt" || step.kind == "pivot"
@@ -4103,15 +4121,15 @@ def check_plan_internal: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(
             };
             let receipt = {contractId: contract_id, inputDigest: hash::sha256(json::stringify(envelope.intent)),
                 consumedStepIds: array::map(authored.steps, fn(step) { step.id })}.ty!(Receipt);
-            let indices = array::map(array::enumerate(checked), fn(entry) { entry.0 });
+            let sources = array::map(array::enumerate(checked), fn(entry) { rel::input_name(scope, entry.0) });
             let union_plan: CheckedTemplate = {
                 template: {
                     container: "table",
                     receipt,
                     columns: array::map(union_summary.columns, to_wire_column),
                     max_rows: ps::row_bound_to_option(union_summary.row_bound),
-                    prefix: compose_inputs(array::map(checked, fn(b) { b.leaf })),
-                    sql: rel::render("", RelPlan::Union(indices)),
+                    prefix: compose_inputs(scope, array::map(checked, fn(b) { b.leaf })),
+                    sql: rel::render("", RelPlan::Union(sources)),
                     total_sql: None,
                     order_clause: None,
                     key_columns: ps::key_proof_columns(union_summary.key_proof)
@@ -4120,7 +4138,7 @@ def check_plan_internal: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(
                 pivot_rank: None,
                 summary: union_summary
             };
-            let planned = finish_projected(union_plan, request.steps, regroup, payload.profile, dialect, published_types, quote, catalog);
+            let planned = finish_projected(union_plan, request.steps, regroup, payload.profile, dialect, published_types, quote, catalog, scope);
             finish(planned)
             }
             }
@@ -4143,14 +4161,14 @@ def check_plan_internal: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(
 def check_plan: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), String, Array(DeviceCast), Array(ProjectionAlignment), Array(typed::TypeRef), Value) -> Value = fn(payload, catalog, relations, contract_id, casts, alignments, published_types, input) {
     let envelope = codec::decode@[Envelope](input).unwrap!();
     let authored = decode_plan(envelope.intent);
-    encode_checked_plan(check_plan_internal(payload, catalog, relations, contract_id, casts, alignments, published_types, envelope, authored))
+    encode_checked_plan(check_plan_internal(payload, catalog, relations, contract_id, casts, alignments, published_types, envelope, authored, "__rel"))
 };
 
 pub def check_with_casts: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), String, Array(DeviceCast), Array(ProjectionAlignment), Array(typed::TypeRef), Value) -> Value =
     fn(payload, catalog, relations, contract_id, casts, alignments, published_types, input) {
         let envelope = codec::decode@[Envelope](input).unwrap!();
         let authored = decode_plan(envelope.intent);
-        let checked = check_plan_internal(payload, catalog, relations, contract_id, casts, alignments, published_types, envelope, authored);
+        let checked = check_plan_internal(payload, catalog, relations, contract_id, casts, alignments, published_types, envelope, authored, "__rel");
         let summary = match checked {
             CheckedPlan::Leaf(leaf) => leaf.summary,
             CheckedPlan::Composed(composed) => composed.summary
